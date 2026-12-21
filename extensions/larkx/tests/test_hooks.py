@@ -24,7 +24,7 @@ from larkx_persona.connector import AGENT_SUFFIX, Connector  # noqa: E402
 from larkx_persona.hooks import (BAD_URL, NO_URL, RESERVED_COMMAND, Hooks, command_request, delivery_id, dial_url,  # noqa: E402
                                  parse_commands, parse_url, post_json, sign)
 from larkx_persona.main import Plugin  # noqa: E402
-from larkx_persona.real import RealBackend, SendRejectedError  # noqa: E402
+from larkx_persona.real import RealBackend, SendPreparationError, SendRejectedError  # noqa: E402
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
 
@@ -889,15 +889,37 @@ class ConnectorReplyTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual((sent_posts[1]["root"], sent_posts[1]["reply_in_thread"]), ("r1", True))
 
-        # When send_post rejects, delivery falls back to plain text once.
-        def rejecting_post(chat, body, root, reply_in_thread=True):
-            raise SendRejectedError(code=1, message="rejected")
+        # When send_post fails before delivery or is explicitly rejected, delivery falls back to plain text once.
+        for idx, err in enumerate((SendRejectedError(code=1, message="rejected"), SendPreparationError("bad post")), start=3):
+            def failing_post(chat, body, root, reply_in_thread=True, exc=err):
+                raise exc
 
-        self.backend.send_post = rejecting_post
-        self.c._on_live(message("m3", "g1", 3, kind="group", sender=ME, text="/weather"))
-        sent = self.posted(1)
-        self.assertEqual((sent["chat"], sent["text"], sent["root"], sent["reply_in_thread"]),
-                         ("g1", "Status fallback", "m3", False))
+            self.backend.send_post = failing_post
+            self.c._on_live(message("m%d" % idx, "g1", idx, kind="group", sender=ME, text="/weather"))
+            sent = self.posted(idx - 2)
+            self.assertEqual((sent["chat"], sent["text"], sent["root"], sent["reply_in_thread"]),
+                             ("g1", "Status fallback", "m%d" % idx, False))
+
+        # Ambiguous delivery outcomes (None from 5xx/408/missing id, or transport TimeoutError) must not send a
+        # duplicate plain-text fallback, preserving at-most-once delivery.
+        before_plain = len(self.backend.sent_calls)
+        for idx, outcome in enumerate((None, TimeoutError("gateway timeout")), start=5):
+            calls = []
+
+            def ambiguous_post(chat, body, root, reply_in_thread=True, result=outcome, seen=calls):
+                seen.append(root)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            self.backend.send_post = ambiguous_post
+            self.c._on_live(message("m%d" % idx, "g1", idx, kind="group", sender=ME, text="/weather"))
+            deadline = time.time() + 2
+            while not calls and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(calls, ["m%d" % idx])
+        time.sleep(0.1)
+        self.assertEqual(len(self.backend.sent_calls), before_plain)
 
     def test_a_post_copy_arriving_while_sending_triggers_nothing(self):
         post = {
